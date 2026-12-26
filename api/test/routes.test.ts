@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import app from "../../supabase/functions/make-server-283d8046/app.ts";
 import * as kv from "../../supabase/functions/make-server-283d8046/kv.ts";
+import { setD1 } from "../../supabase/functions/make-server-283d8046/bindings.ts";
 import { recordChurchAudit } from "../../supabase/functions/make-server-283d8046/audit.ts";
 import { friendlyError, MAINTENANCE_ERROR } from "../../src/app/lib/friendly-error.ts";
 import { type Harness, startHarness } from "./harness.ts";
@@ -387,5 +388,52 @@ describe("reverse geocoding a map point", () => {
     const busy = await call("/geocode/reverse?lat=30.3&lng=-97.7");
     expect(busy.status).toBe(503);
     expect(busy.headers.get("Retry-After")).toBe("1");
+  });
+});
+
+describe("church reads and Google records", () => {
+  const google = (churchId: string, fields: object) => kv.set(`enrichment:google:${churchId}`, { churchId, placeId: `p-${churchId}`, confidence: "high", ...fields });
+  /** Every SQL statement run while `fn` runs. */
+  const queriesDuring = async (fn: () => Promise<void>) => {
+    const seen: string[] = [];
+    setD1({ prepare: (sql: string) => { seen.push(sql); return h.db.prepare(sql); }, batch: (s: any) => h.db.batch(s) } as never);
+    try { await fn(); } finally { setD1(h.db); }
+    return seen;
+  };
+  const WY = Array.from({ length: 450 }, (_, i) => ({ id: `WY-${5001 + i}`, shortId: String(50010000 + i), name: `Church ${i}`, address: "", city: "Casper", state: "WY", lat: 42.8, lng: -106.3, denomination: "Baptist", attendance: 50 }));
+  WY.push({ ...WY[0], id: "community-WY-17-abc", shortId: "60010000" });
+
+  beforeAll(async () => {
+    await kv.set("churches:US:WY", WY);
+    await google("WY-5001", { phone: "(307) 555-0100", website: "https://google.example" });
+    await google("community-WY-17-abc", { website: "https://community.example" });
+    await google("WY-5002", { website: "https://low.example", confidence: "low" });
+    await kv.set("suggestions:WY-5001", { churchId: "WY-5001", submissions: [{ ip: "a", field: "phone", value: "3075550199", timestamp: Date.now() }] });
+  });
+
+  it("returns one church with its own overlays, in a handful of queries", async () => {
+    let church: any;
+    const sql = await queriesDuring(async () => { church = (await (await call("/churches/WY/church/50010000")).json() as any).church; });
+    // The community correction wins over Google; Google fills what is still empty.
+    expect(church).toMatchObject({ id: "WY-5001", website: "https://google.example" });
+    expect(church.phone.replace(/\D/g, "")).toContain("3075550199");
+    expect(sql.length).toBeLessThanOrEqual(3);
+    expect((await (await call("/churches/WY/church/50010001")).json() as any).church.website).toBeUndefined();
+    expect((await call("/churches/WY/church/99999999")).status).toBe(404);
+  });
+
+  it("gives a region the same values without asking for a key per church", async () => {
+    let body: any;
+    await call("/churches/WY"); // First read stores the calibration.
+    const sql = await queriesDuring(async () => { body = await (await call("/churches/WY")).json(); });
+    const by = (id: string) => body.churches.find((c: any) => c.id === id);
+    expect(body.count).toBe(WY.length);
+    expect(by("WY-5001")).toMatchObject({ website: "https://google.example" });
+    expect(by("community-WY-17-abc").website).toBe("https://community.example");
+    expect(by("WY-5002").website).toBeUndefined();
+    const single = (await (await call("/churches/WY/church/50010000")).json() as any).church;
+    expect(by("WY-5001").phone).toBe(single.phone);
+    // At most a key range and a value read per prefix, however many churches the region has.
+    expect(sql.filter((q) => q.includes("json_each")).length).toBeLessThanOrEqual(3);
   });
 });
