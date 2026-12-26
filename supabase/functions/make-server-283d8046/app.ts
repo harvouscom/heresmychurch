@@ -1391,9 +1391,12 @@ app.get(`${P}/v1/churches/:state/:shortId`,async(c)=>{
 
 async function getApprovedCorrectionsForState(st:string):Promise<Record<string,Record<string,string>>>{
   const [regular,community]=await Promise.all([kv.getByPrefix(`suggestions:${st}-`),kv.getByPrefix(`suggestions:community-${st}-`)]);
-  const all=[...(Array.isArray(regular)?regular:[]),...(Array.isArray(community)?community:[])];
+  return approvedCorrectionsFrom([...(Array.isArray(regular)?regular:[]),...(Array.isArray(community)?community:[])]);
+}
+
+function approvedCorrectionsFrom(entries:any[]):Record<string,Record<string,string>>{
   const approved:Record<string,Record<string,string>>={};
-  for(const entry of all){
+  for(const entry of entries){
     if(!entry||!Array.isArray(entry.submissions))continue;
     const id=entry.churchId||"";if(!id)continue;
     const con=consensus(entry.submissions);
@@ -1423,27 +1426,27 @@ function mergeCorrectionsIntoChurches(churches:any[],corrections:Record<string,R
   }
 }
 
+/** `TX-123` -> `TX-`, `CA-ON-123` -> `CA-ON-`, `community-TX-17…` -> `community-TX-`. Null for other shapes. */
+function churchIdPrefix(id:string):string|null{
+  return id.match(/^(?:[A-Za-z][A-Za-z0-9]*-)+?(?=\d)/)?.[0]??null;
+}
+
+/**
+ * Few churches have a Google record, so read the records that exist under the region's id prefixes.
+ * Asking for one key per church cost about 170 D1 queries per Texas read, nearly all of them misses.
+ */
 async function getGoogleEnrichmentsForChurches(churches:any[]):Promise<Record<string,GoogleEnrichment>>{
-  const ids=churches.map((c:any)=>c?.id).filter((id:unknown):id is string=>typeof id==="string"&&!!id);
+  const ids=new Set<string>(churches.map((c:any)=>c?.id).filter((id:unknown):id is string=>typeof id==="string"&&!!id));
+  const prefixes=new Set<string>(),unprefixed:string[]=[];
+  for(const id of ids){const p=churchIdPrefix(id);if(p)prefixes.add(p);else unprefixed.push(id);}
+  const lists=await Promise.all([
+    ...[...prefixes].map((p)=>kv.getByPrefix(googleEnrichmentKey(p))),
+    ...(unprefixed.length?[kv.mget(unprefixed.map(googleEnrichmentKey))]:[]),
+  ]);
   const out:Record<string,GoogleEnrichment>={};
-  const BATCH=100,CONCURRENCY=4;
-  const batches:string[][]=[];
-  for(let i=0;i<ids.length;i+=BATCH)batches.push(ids.slice(i,i+BATCH));
-  // Run a few mgets at a time rather than strictly one after another.
-  let next=0;
-  const worker=async()=>{
-    while(next<batches.length){
-      const batch=batches[next++];
-      const vals=await kv.mget(batch.map(googleEnrichmentKey));
-      for(let j=0;j<batch.length;j++){
-        const v=vals[j];
-        if(v&&typeof v==="object"&&(v as GoogleEnrichment).placeId&&(v as GoogleEnrichment).confidence==="high"){
-          out[batch[j]]=v as GoogleEnrichment;
-        }
-      }
-    }
-  };
-  await Promise.all(Array.from({length:Math.min(CONCURRENCY,batches.length)},worker));
+  for(const v of lists.flat() as (GoogleEnrichment|null)[]){
+    if(v&&typeof v==="object"&&v.placeId&&v.confidence==="high"&&ids.has(v.churchId))out[v.churchId]=v;
+  }
   return out;
 }
 
@@ -1456,6 +1459,16 @@ async function applyCorrectionsAndGoogleEnrichment(churches:any[],st:string):Pro
     mergeGoogleEnrichmentsIntoChurches(churches,enrichments,corrections);
   }catch(e){console.log(`Google enrichment merge skipped for ${st}: ${e}`);}
   return corrections;
+}
+
+/** The same overlay for one church: two key reads instead of the whole region's. */
+async function applyOverlaysToChurch(church:any):Promise<void>{
+  const corrections=approvedCorrectionsFrom([await kv.get(`suggestions:${church.id}`)]);
+  mergeCorrectionsIntoChurches([church],corrections);
+  try{
+    const enrichment=await kv.get(googleEnrichmentKey(church.id)) as GoogleEnrichment|undefined;
+    if(enrichment?.placeId)mergeGoogleEnrichmentsIntoChurches([church],{[church.id]:enrichment},corrections);
+  }catch(e){console.log(`Google enrichment merge skipped for ${church.id}: ${e}`);}
 }
 
 // Parse state from church id (e.g. "TX-123" -> "TX", "community-CA-xxx" -> "CA")
@@ -1939,7 +1952,6 @@ app.get(`${P}/churches/:state/church/:shortId`,async(c)=>{
     if(!segment||!gS(st))return c.json({error:"Invalid state or shortId"},400);
     let ch=await getChurches(st);
     if(!ch||!Array.isArray(ch)||!ch.length)return c.json({church:null,error:"No data for state"},404);
-    await applyCorrectionsAndGoogleEnrichment(ch,st);
     const withShort=addShortIdsUnique(ch,st);
     const statePrefix=`${st}-`;
     const church=withShort.find((c:any)=>{
@@ -1949,6 +1961,8 @@ app.get(`${P}/churches/:state/church/:shortId`,async(c)=>{
       return false;
     });
     if(!church)return c.json({church:null,error:"Church not found"},404);
+    // Overlay only this church. Every church page and crawler visit lands here.
+    await applyOverlaysToChurch(church);
     return c.json({church,state:{abbrev:gS(st).a,name:gS(st).n,lat:gS(st).la,lng:gS(st).lo}});
   }catch(e){console.error(`${c.req.method} ${c.req.path} failed:`,e);return c.json({church:null,error:SERVER_ERROR_MSG},500);}
 });
