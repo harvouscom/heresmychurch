@@ -16,6 +16,8 @@ import { setR2Binding } from "../supabase/functions/make-server-283d8046/r2.ts";
 import { setD1, setKvBucket, setSearchD1 } from "../supabase/functions/make-server-283d8046/bindings.ts";
 import { setPublicationQueue, dispatchPublications, publishQueuedTarget, publicationHealth, releasePublication, validPublicationTarget, nudgePublications } from "../supabase/functions/make-server-283d8046/publication.ts";
 import { collectRetiredObjects } from "../supabase/functions/make-server-283d8046/recovery.ts";
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { hqRequest } from "./hq.ts";
 import { generateOgImage } from "./og-image.ts";
 import { handlePresence } from "./presence.ts";
 
@@ -58,6 +60,19 @@ function configure(env:Env,ctx:ExecutionContext):void {
 
     setPublicationQueue(env.PUBLICATIONS ?? null);
  }
+
+/**
+ * The review queue for Harvous HQ. A named entrypoint has no web address: only a Worker in this
+ * Cloudflare account that binds to it by name can call it, so there is no key to keep.
+ */
+export class HqReview extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const asked = hqRequest(request);
+    if (!asked) return Response.json({ error: "Not found" }, { status: 404 });
+    configure(this.env, this.ctx);
+    return app.fetch(asked, this.env, this.ctx);
+  }
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
