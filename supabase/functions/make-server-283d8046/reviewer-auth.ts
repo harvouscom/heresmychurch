@@ -62,6 +62,17 @@ export async function verifyAccessJwt(token: string | undefined | null, now = Da
   }
 }
 
+/**
+ * Reviewers known without a token: requests a Worker in our own account sent through a private
+ * binding (api/hq.ts). Kept by request object, so nothing in a request's headers or URL can claim it.
+ */
+const trusted = new WeakMap<Request, Reviewer>();
+export function trustRequest(request: Request, reviewer: Reviewer): Request {
+  trusted.set(request, reviewer);
+  return request;
+}
+export const trustedReviewer = (request: Request): Reviewer | null => trusted.get(request) ?? null;
+
 /** Timing-safe string comparison for admin keys. */
 export function sameSecret(a: string, b: string): boolean {
   if (!a || !b) return false;

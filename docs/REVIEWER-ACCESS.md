@@ -15,6 +15,10 @@ The review queue no longer needs a key in the URL. Reviewers sign in with Cloudf
   Anyone can send the header to `api.heresmychurch.com`, so it is never trusted without these checks.
 - Maintenance routes (populate, search, admin, migrate, publish, operations) accept `x-admin-key: $ADMIN_KEY`. Signed-in reviewers can use them too. The scripts in `scripts/` send `ADMIN_KEY`, or `MODERATOR_KEY` until it is retired.
 
+## Harvous HQ
+
+Harvous HQ, the private Slack app, does a reviewer's work from Slack: decides on the queue, and finds, edits, adds, hides and restores churches. It needs no key or token: `hmc-api` exports a named entrypoint, `HqReview` (`api/hq.ts`), which has no web address and can only be called by a Worker in the same Cloudflare account that binds to it. It allows only those routes, not maintenance or the engine's settings. Its decisions are recorded as `reviewer:harvous-hq`. Retiring the moderator key does not affect it.
+
 ## One-time setup
 
 1. In Zero Trust, go to **Access → Applications → Add → Self-hosted**, with domain `heresmychurch.com` and path `review`. Add a policy that allows your email, and note the application's **Audience (AUD) tag**.

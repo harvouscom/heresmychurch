@@ -9,7 +9,7 @@ import { getD1 } from "./bindings.ts";
 import { registerModeration, enqueueModeration, runModerationItem, recordPersonDecision, getModerationConfig, setModerationConfig, undoDecision, latestDecisions, recentDecisions, shadowAgreement, ALL_FIELDS as MODERATION_FIELDS } from "./moderation/runner.ts";
 import { spamReason } from "./moderation/policy.ts";
 import { claimState, decorateClaims, ownerActorKey, ownerReviewMs, queueOwnerDigest, transferClaim, writeClaim } from "./church-ownership.ts";
-import { verifyAccessJwt, sameSecret, type Reviewer } from "./reviewer-auth.ts";
+import { verifyAccessJwt, trustedReviewer, sameSecret, type Reviewer } from "./reviewer-auth.ts";
 import { POP } from "./state-populations.ts";
 import {
   countyPopulation,
@@ -886,6 +886,8 @@ const P="/make-server-283d8046";
 // gets a clean 503. The exempt routes are what a cutover itself needs, and check the moderator key.
 // Resolve a Cloudflare Access reviewer once per request, so key checks below stay synchronous.
 app.use("*",async(c,next)=>{
+  const known=trustedReviewer(c.req.raw);
+  if(known){(c as any).set("reviewer",known);return next();}
   const token=c.req.header("cf-access-jwt-assertion");
   if(token){const r=await verifyAccessJwt(token);if(r)(c as any).set("reviewer",r);}
   return next();
@@ -3034,17 +3036,28 @@ registerChurchPortalRoutes(app, P, {
 // a confirmation sent to the new address (church-portal.ts); attendance is reported privately.
 const OWNER_FIELDS=["name","address","denomination","serviceTimes","phone","website","pastorName","languages","ministries"];
 /** Applies a claimed church's own edits in one write, then clears visitor proposals on those fields. */
-async function applyOwnerEdits(churchId:string,fields:Record<string,string>,emailHash:string):Promise<{applied:string[];errors:{field:string;error:string}[]}>{
+const applyOwnerEdits=(churchId:string,fields:Record<string,string>,emailHash:string)=>
+  applyListingEdits(churchId,fields,{allowed:OWNER_FIELDS,source:"church_owner",actor:{type:"church",id:ownerActorKey(emailHash)}});
+/** One write for several fields at once. A reviewer (`reviewer`) can also empty a field and place the pin. */
+async function applyListingEdits(churchId:string,fields:Record<string,string>,by:{allowed:string[];source:string;actor:ReviewActor;reviewer?:boolean}):Promise<{applied:string[];errors:{field:string;error:string}[];note?:string;church?:any}>{
+  let note:string|undefined;
   const errors:{field:string;error:string}[]=[];const con:Record<string,any>={};
   for(const[field,raw]of Object.entries(fields)){
-    if(!OWNER_FIELDS.includes(field)){errors.push({field,error:"This field can't be changed here."});continue;}
+    if(!by.allowed.includes(field)){errors.push({field,error:"This field can't be changed here."});continue;}
+    if(by.reviewer&&CLEARABLE_FIELDS.has(field)&&!String(raw).trim()){con[field]={approved:true,value:"",votes:0,needed:THR};continue;}
     const prepared=prepareSuggestion(churchId,field,raw);
     if(!prepared.ok){errors.push({field,error:prepared.error});continue;}
     let value=prepared.storeValue;
     if(field==="address"){
       const st=regionFromChurchId(churchId)||"";
       const parsed=parseAddressValue(value,st);
-      const geo=parsed?await geocodeAddress(parsed.address,parsed.city,parsed.state):null;
+      const placed=by.reviewer&&parsed?.lat!=null&&parsed.lng!=null?{lat:parsed.lat,lng:parsed.lng}:null;
+      let geo=placed??(parsed?await geocodeAddress(parsed.address,parsed.city,parsed.state):null);
+      if(!geo&&by.reviewer&&parsed){
+        // A reviewer may know a street the geocoder doesn't. Within the same city the pin can stay where it was.
+        const rows=await getChurches(st);const ch=Array.isArray(rows)?rows.find((x:any)=>x.id===churchId):null;
+        if(ch&&ch.lat!=null&&ch.lng!=null&&String(ch.city||"").trim().toLowerCase()===parsed.city.toLowerCase()){geo={lat:ch.lat,lng:ch.lng};note="The map couldn't find that street, so the pin stayed where it was.";}
+      }
       if(!parsed||!geo||!coordsInRegion(geo.lat,geo.lng,st)){errors.push({field,error:"We couldn't find that address. Check the street and city."});continue;}
       parsed.lat=geo.lat;parsed.lng=geo.lng;value=JSON.stringify(parsed);
     }
@@ -3052,11 +3065,11 @@ async function applyOwnerEdits(churchId:string,fields:Record<string,string>,emai
   }
   const names=Object.keys(con);
   if(!names.length)return{applied:[],errors};
-  const applied=await applyApprovedCorrections(churchId,con,{source:"church_owner",actor:{type:"church",id:ownerActorKey(emailHash)}});
+  const applied=await applyApprovedCorrections(churchId,con,{source:by.source,actor:by.actor});
   if(!applied.updated)return{applied:[],errors:[...errors,{field:"listing",error:"This listing is no longer available."}]};
   await clearFieldProposals(churchId,names);
   if(applied.state&&applied.churches&&applied.corrections)await runDeferredIndexAndStats(applied.state,applied.churches,churchId,applied.corrections);
-  return{applied:names,errors};
+  return{applied:names,errors,church:applied.churches?.find((ch:any)=>ch.id===churchId),...(note?{note}:{})};
 }
 /** Applies a confirmed new contact email from the church itself and moves the claim to it. */
 async function setOwnerEmail(churchId:string,email:string,fromHash:string):Promise<boolean>{
@@ -3287,7 +3300,7 @@ type AddChurchResult=
   |{kind:"added";church:any;mainChurch:any};
 /** Shared add-church path for the site form and Lookup. Duplicate check, rate limit (only once the input
  *  is valid and has no near-duplicates), then the church goes live. actorKey is the vote/rate identity. */
-async function addChurchCore(b:AddChurchInput,actor:{actorKey:string;auditSource:string}):Promise<AddChurchResult>{
+async function addChurchCore(b:AddChurchInput,actor:{actorKey:string;auditSource:string;reviewer?:boolean}):Promise<AddChurchResult>{
   const ip=actor.actorKey;
   const err=(error:string,status=400):AddChurchResult=>({kind:"error",status,error});
   const str=(v:unknown,max:number)=>(typeof v==="string"||typeof v==="number")?String(v).trim().slice(0,max):"";
@@ -3335,7 +3348,7 @@ async function addChurchCore(b:AddChurchInput,actor:{actorKey:string;auditSource
   const raw=await kv.get(rlKey);
   const now=Date.now();
   const data=(!raw||(now-(raw.windowStart||0))>ADD_CHURCH_WINDOW_MS)?{count:1,windowStart:now}:{count:(raw.count||0)+1,windowStart:raw.windowStart||now};
-  if(data.count>ADD_CHURCH_RATE_LIMIT)return err("Too many church submissions. Please try again later.",429);
+  if(data.count>ADD_CHURCH_RATE_LIMIT&&!actor.reviewer)return err("Too many church submissions. Please try again later.",429);
   await kv.set(rlKey,data);
   const id=cc==="US"
     ?`community-${st}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`
@@ -3803,7 +3816,7 @@ app.post(`${P}/moderate/evidence`,async(c)=>{
 // the audit log says who decided, and a reviewVersion, so a stale decision can't overwrite a newer edit.
 export type ReviewActor={type:"moderator";key:string}|{type:"system";id:string}|{type:"church";id:string};
 type ReviewResult=
-  |{ok:true;churchId:string;field:string;applied:boolean;value?:any;rejected?:boolean;hidden?:boolean;newChurchId?:string;newChurchShortId?:string}
+  |{ok:true;churchId:string;field:string;applied:boolean;value?:any;rejected?:boolean;hidden?:boolean;newChurchId?:string;newChurchShortId?:string;before?:string;after?:string}
   |{ok:false;status:number;error:string};
 function auditOptsFor(actor:ReviewActor):AuditActorOpts{
   return actor.type==="moderator"?{hashModKey:actor.key}:{actor:{type:actor.type,id:actor.id}};
@@ -3981,11 +3994,12 @@ async function approveSuggestion(o:{churchId:string;field:string;value?:unknown;
     return{ok:true,applied:hidden,hidden,churchId,field,value:valueToApply};
   }
   const singleCon:Record<string,any>={[field]:{approved:true,value:valueToApply,votes:0,needed:THR}};
+  const before=reviewValue(reviewedChurches?.find((ch:any)=>ch.id===churchId),field);
   const applied=await applyApprovedCorrections(churchId,singleCon,{source,actor:o.actor},reviewedChurches??undefined);
   if(applied.previousValues){ex.previousValues=ex.previousValues||{};for(const[f,val]of Object.entries(applied.previousValues))ex.previousValues[f]=val;}
   await finish();
   if(applied.updated&&applied.state&&applied.churches&&applied.corrections){void runDeferredIndexAndStats(applied.state,applied.churches,churchId,applied.corrections).catch(()=>{});}
-  return{ok:true,applied:applied.updated,churchId,field,value:valueToApply};
+  return{ok:true,applied:applied.updated,churchId,field,value:valueToApply,before,after:reviewValue(applied.churches?.find((ch:any)=>ch.id===churchId),field)};
 }
 
 /** Rejects a field's proposals. With value, only submissions of that value are dropped, so a competing value survives. */
@@ -4064,7 +4078,8 @@ const moderateApproveChurchHandler=async(c:any)=>{
     const{churchId}=await c.req.json();
     if(!churchId)return c.json({error:"Missing churchId"},400);
     const parts=churchId.split("-");if(parts.length<3||parts[0]!=="community")return c.json({error:"Invalid community church ID"},400);
-    const st=parts[1];const store=await getPending(st);
+    const st=regionFromChurchId(churchId);if(!st)return c.json({error:"Invalid community church ID"},400);
+    const store=await getPending(st);
     if(!store||!Array.isArray(store.churches))return c.json({error:"Not found"},404);
     const ch=store.churches.find((x:any)=>x.id===churchId);
     if(!ch)return c.json({error:"Church not found"},404);
@@ -4091,7 +4106,8 @@ const moderateRejectChurchHandler=async(c:any)=>{
     const{churchId}=await c.req.json();
     if(!churchId)return c.json({error:"Missing churchId"},400);
     const parts=churchId.split("-");if(parts.length<3||parts[0]!=="community")return c.json({error:"Invalid community church ID"},400);
-    const st=parts[1];const store=await getPending(st);
+    const st=regionFromChurchId(churchId);if(!st)return c.json({error:"Invalid community church ID"},400);
+    const store=await getPending(st);
     if(!store||!Array.isArray(store.churches))return c.json({error:"Not found"},404);
     store.churches=store.churches.filter((x:any)=>x.id!==churchId);
     await setPending(st,store);
@@ -4101,6 +4117,99 @@ const moderateRejectChurchHandler=async(c:any)=>{
   }catch(e){return serverError(c,e);}
 };
 app.post(`${P}/moderate/reject/church`,moderateRejectChurchHandler);
+
+// ── A reviewer's own changes ──
+// Beyond deciding on what visitors propose: look a church up, fix it, add it, take it off the map.
+const REVIEWER_FIELDS=[...OWNER_FIELDS,"email","homeCampusId","attendance"];
+const CLEARABLE_FIELDS=new Set(["serviceTimes","phone","website","pastorName","languages","ministries","email","homeCampusId"]);
+/** A field as an edit form holds it, in the shape edits are sent back in. */
+function reviewValue(ch:any,field:string):string|undefined{
+  if(!ch)return undefined;
+  if(field==="address")return JSON.stringify({address:ch.address||"",city:ch.city||"",state:ch.state||regionFromChurchId(ch.id)||"",postcode:ch.postcode||"",lat:ch.lat,lng:ch.lng});
+  const v=ch[field];
+  return Array.isArray(v)?v.join(", "):String(v??"");
+}
+/** Same value, for spotting an edit made since the form opened. Where the pin sits isn't part of it. */
+function sameReviewValue(field:string,a:string,b:string):boolean{
+  if(field!=="address")return a.trim()===b.trim();
+  const key=(v:string)=>{try{const o=JSON.parse(v);return[o.address,o.city,o.state,o.postcode].map((x)=>String(x??"").trim()).join("|");}catch{return v;}};
+  return key(a)===key(b);
+}
+const findListing=async(churchId:unknown):Promise<{st:string;church:any}|null>=>{
+  const st=typeof churchId==="string"?regionFromChurchId(churchId):null;
+  const rows=st?await getChurches(st):null;
+  const church=Array.isArray(rows)?rows.find((x:any)=>x.id===churchId):null;
+  return st&&church?{st,church}:null;
+};
+function reviewerListing(st:string,ch:any){
+  return{
+    id:ch.id,shortId:ch.shortId||toShortId(ch.id,ch.state||st),country:regionCountry(st),state:ch.state||st,lat:ch.lat,lng:ch.lng,
+    fields:Object.fromEntries(REVIEWER_FIELDS.map((f)=>[f,reviewValue(ch,f)??""])),
+    lastVerified:ch.lastVerified,listingStatus:ch.listingStatus,relocatedTo:ch.relocatedTo,
+  };
+}
+const reviewerRoute=(path:string,method:"get"|"post",handler:(c:any)=>Promise<Response>)=>{
+  const wrapped=async(c:any)=>{try{if(!checkModKey(c))return c.json({error:"Unauthorized"},401);return await handler(c);}catch(e){return serverError(c,e);}};
+  app[method](`${P}${path}`,wrapped);app[method](path,wrapped);
+};
+reviewerRoute("/moderate/church/:churchId","get",async c=>{
+  const churchId=c.req.param("churchId");
+  const found=await findListing(churchId);
+  if(found)return c.json({church:{...reviewerListing(found.st,found.church),claimed:(await claimState(found.church)).claimed}});
+  const row:any=usesD1()?await getD1().prepare("SELECT region,doc,reason FROM hidden_churches WHERE church_id=?1 AND restored_at IS NULL").bind(churchId).first():null;
+  return row?c.json({church:{...reviewerListing(row.region,JSON.parse(row.doc)),hidden:row.reason}}):c.json({error:"That church isn't on the map"},404);
+});
+// `was` is what the reviewer saw. A field that changed since is refused, and then nothing is written.
+reviewerRoute("/moderate/church/edit","post",async c=>{
+  const{churchId,fields,was}=await c.req.json();
+  if(!fields||typeof fields!=="object"||Array.isArray(fields)||!Object.keys(fields).length)return c.json({error:"Nothing to change"},400);
+  if(Object.values(fields).some((v)=>typeof v!=="string"))return c.json({error:"Field values must be text"},400);
+  const found=await findListing(churchId);
+  if(!found)return c.json({error:"That church isn't on the map"},404);
+  const before=Object.fromEntries(Object.keys(fields).map((f)=>[f,reviewValue(found.church,f)??""]));
+  for(const f of Object.keys(fields))if(typeof was?.[f]==="string"&&!sameReviewValue(f,was[f],before[f]))throw new EditConflictError();
+  const r=await applyListingEdits(churchId,fields,{allowed:REVIEWER_FIELDS,source:"reviewer_edit",actor:moderatorActor(c),reviewer:true});
+  if(!r.applied.length)return c.json({error:r.errors[0]?.error||"Nothing was changed",errors:r.errors},400);
+  await invalidateReviewStatsCache();
+  return c.json({success:true,applied:r.applied,errors:r.errors,note:r.note,
+    before:Object.fromEntries(r.applied.map((f)=>[f,before[f]])),after:Object.fromEntries(r.applied.map((f)=>[f,reviewValue(r.church,f)??""])),
+    church:reviewerListing(found.st,r.church)});
+});
+reviewerRoute("/moderate/church/add","post",async c=>{
+  const b=await c.req.json();const text=(v:unknown)=>typeof v==="string"?v.trim():"";
+  const st=text(b?.state).toUpperCase();
+  if(!isValidRegion(st))return c.json({error:"Use a state or region code, like TX",field:"state"},400);
+  for(const[f,label]of[["name","a name"],["address","a street address"],["city","a city"]])if(!text(b[f]))return c.json({error:`Add ${label}`,field:f},400);
+  let lat=Number(b.lat),lng=Number(b.lng);
+  if(b.lat==null||b.lng==null||!coordsInRegion(lat,lng,st)){
+    if(b.lat!=null)return c.json({error:"That pin isn't in this state",field:"pin"},400);
+    const geo=await geocodeAddress(text(b.address),text(b.city),st);
+    if(!geo)return c.json({error:"The map couldn't find that address. Check it, or give the pin's latitude and longitude.",field:"address"},400);
+    lat=geo.lat;lng=geo.lng;
+  }
+  const list=(v:unknown)=>text(v)?text(v).split(",").map((s)=>s.trim()).filter(Boolean):undefined;
+  const email=text(b.email);
+  if(email&&!EMAIL_RE.test(email))return c.json({error:"Invalid email address",field:"email"},400);
+  // The email is set below as the reviewer's own decision, not queued for one.
+  const r=await addChurchCore({...b,email:undefined,languages:list(b.languages),ministries:list(b.ministries),state:st,lat,lng},{actorKey:getModKey(c),auditSource:"reviewer_add",reviewer:true});
+  if(r.kind==="error")return c.json({error:r.error},r.status as any);
+  if(r.kind==="similar")return c.json({similar:r.similar});
+  if(r.kind==="mainDup")return c.json({similar:[r.existingChurch]});
+  if(r.kind==="pendingDup")return c.json({error:"A church with this name is already waiting there"},409);
+  const churchId=r.mainChurch.id;
+  if(email)await applyListingEdits(churchId,{email},{allowed:REVIEWER_FIELDS,source:"reviewer_add",actor:moderatorActor(c),reviewer:true});
+  const now=await findListing(churchId);
+  return c.json({success:true,church:reviewerListing(st,now?.church??r.mainChurch)});
+});
+reviewerRoute("/moderate/church/hide","post",async c=>{
+  const{churchId,reason}=await c.req.json();
+  if(typeof churchId!=="string"||!(REMOVAL_REPORT_FIELDS.has(reason)||reason==="addedByMistake"))return c.json({error:"Choose a reason"},400);
+  if(!usesD1())return c.json({error:"Taking a church off the map needs D1."},503);
+  const found=await findListing(churchId);
+  if(!found)return c.json({error:"That church isn't on the map"},404);
+  await hideListing({churchId,reason,actor:moderatorActor(c),source:"reviewer_hide"});
+  return c.json({success:true,church:reviewerListing(found.st,found.church)});
+});
 
 // ── Automated moderation ──
 /** Queues a proposal for the engine and, on the Worker, starts on it right after the response. */
